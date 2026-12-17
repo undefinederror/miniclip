@@ -6,7 +6,7 @@ import fs from 'node:fs'
 import { spawn } from 'node:child_process'
 import Database from 'better-sqlite3'
 import crypto from 'crypto'
-import { type Settings, defaultSettings } from '../src/shared/settings'
+import { type Settings, defaultSettings, SETTINGS_VERSION, UNLIMITED_SIZE_KB, isUnlimitedHistory, isUnlimitedSizeKb } from '../src/shared/settings'
 import log from 'electron-log/main'
 import { screen } from 'electron'
 
@@ -178,18 +178,42 @@ function getDb(): Database.Database {
   return db
 }
 
+function migrateSettings(raw: Partial<Settings>): { settings: Settings; migrated: boolean } {
+  let migrated = false
+  // v1 (≤ 1.5.0) used 0 to mean "no limit" for the text/image size caps
+  // because 0 was the slider minimum. v2 redefines 0 as "disabled" and adds
+  // an extra top slider stop (Ꝏ) for unlimited, so remap old zeros once.
+  const version = typeof raw.settingsVersion === 'number' ? raw.settingsVersion : 1
+  if (version < SETTINGS_VERSION) {
+    if (raw.maxTextSize === 0) raw.maxTextSize = UNLIMITED_SIZE_KB
+    if (raw.maxImageSize === 0) raw.maxImageSize = UNLIMITED_SIZE_KB
+    raw.settingsVersion = SETTINGS_VERSION
+    migrated = true
+  }
+  return { settings: { ...defaultSettings, ...raw }, migrated }
+}
+
 function getSettings(): Settings {
   try {
     if (fs.existsSync(SETTINGS_PATH)) {
-      return { ...defaultSettings, ...JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf-8')) }
+      const raw = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf-8')) as Partial<Settings>
+      const { settings, migrated } = migrateSettings(raw)
+      if (migrated) {
+        fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2))
+        log.info('Migrated settings to v2: 0 = no limit -> unlimited (Ꝏ)')
+      }
+      return settings
     }
   } catch (e) {
     log.error('Failed to read settings:', e)
   }
-  return defaultSettings
+  return { ...defaultSettings }
 }
 
 function trimHistory(maxSize: number) {
+  // 0 = disabled, top slider stop (Ꝏ) = unlimited: never trim in those modes.
+  // (History's slider minimum is 5, so 0 only comes from a hand-edited setting.)
+  if (maxSize <= 0 || isUnlimitedHistory(maxSize)) return
   try {
     const db = getDb()
     // Only count non-pinned items toward the size limit.
@@ -604,7 +628,8 @@ app.whenReady().then(() => {
          CASE WHEN pinned = 0 THEN sort_time END DESC
        LIMIT ?`
     )
-    const rows = stmt.all(settings.maxHistorySize)
+    // The top slider stop (Ꝏ) means unlimited; SQLite LIMIT -1 returns all rows.
+    const rows = stmt.all(isUnlimitedHistory(settings.maxHistorySize) ? -1 : settings.maxHistorySize)
     const IMAGES_DIR = path.join(app.getPath('userData'), 'images')
 
     return rows.map(row => {
@@ -809,9 +834,20 @@ app.whenReady().then(() => {
 
         const settings = getSettings()
 
-        // Check image size limit
+        // History disabled (maxHistorySize = 0) or image capture disabled
+        // (maxImageSize = 0): skip before converting/writing anything.
+        if (settings.maxHistorySize <= 0) {
+          log.debug('History disabled (maxHistorySize=0), skipping image')
+          return
+        }
+        if (settings.maxImageSize === 0) {
+          log.debug('Image capture disabled (maxImageSize=0), skipping')
+          return
+        }
+
+        // Check image size limit (top slider stop = unlimited)
         const imageSizeKB = imageData.length / 1024
-        if (settings.maxImageSize > 0 && imageSizeKB > settings.maxImageSize) {
+        if (!isUnlimitedSizeKb(settings.maxImageSize) && imageSizeKB > settings.maxImageSize) {
           log.info(`Image too large (${imageSizeKB.toFixed(2)}KB > ${settings.maxImageSize}KB), skipping`)
           return
         }
@@ -859,10 +895,33 @@ app.whenReady().then(() => {
           }
         }
       }
-      // Handle text content (only if no image)
+      // Handle text content (only if no ifmage)
       else if (text && text !== lastText) {
         lastText = text
+        // Ignore whitespace-only captures (e.g. empty-but-indented lines in code).
+        if (!text.trim()) return
+
         const settings = getSettings()
+
+        // History disabled (maxHistorySize = 0) or text capture disabled
+        // (maxTextSize = 0): skip storing anything.
+        if (settings.maxHistorySize <= 0) {
+          log.debug('History disabled (maxHistorySize=0), skipping text')
+          return
+        }
+        if (settings.maxTextSize === 0) {
+          log.debug('Text capture disabled (maxTextSize=0), skipping')
+          return
+        }
+
+        // maxTextSize is expressed in KB, matching maxImageSize.
+        // The top slider stop (Ꝏ) means unlimited.
+        const textSizeKB = Buffer.byteLength(text, 'utf-8') / 1024
+        if (!isUnlimitedSizeKb(settings.maxTextSize) && textSizeKB > settings.maxTextSize) {
+          log.info(`Text too large (${textSizeKB.toFixed(1)}KB > ${settings.maxTextSize}KB), skipping`)
+          return
+        }
+
         // Save text to DB
         try {
           const stmt = getDb().prepare('INSERT INTO clipboard_history (content, content_type, sort_time) VALUES (?, ?, ?)')

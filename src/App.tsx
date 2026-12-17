@@ -135,7 +135,7 @@ function App() {
       if (e.key === "ArrowDown") {
         inputRef.current?.blur();
         setSelectedIndex((prev) => {
-          if (prev === -1) return 0;
+          if (prev === -1 || prev === filteredItems.length - 1) return 0;
           return Math.min(prev + 1, filteredItems.length - 1);
         });
       } else if (e.key === "ArrowUp") {

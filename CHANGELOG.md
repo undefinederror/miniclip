@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.6.0] - 2026-12-12
+
+### Changed
+- **Preferences limits**: `0` now disables text/image capture; the new top
+  slider stop (Ꝏ) means unlimited. Finite maxima remain 100 items and 5 MB.
+  Existing `0 = no limit` settings are migrated automatically.
+
 ## [1.5.0] - 2026-10-26
 
 ### Added 

@@ -1,5 +1,18 @@
 import { useEffect, useState } from 'react';
-import { defaultSettings } from './shared/settings';
+import {
+    defaultSettings,
+    HISTORY_SIZE_MIN,
+    HISTORY_SIZE_STEP,
+    SIZE_KB_STEP,
+    UNLIMITED_HISTORY,
+    UNLIMITED_SIZE_KB,
+} from './shared/settings';
+
+function formatLimit(value: number, unlimitedAt: number, unit = ''): string {
+    if (value >= unlimitedAt) return 'Ꝏ';
+    if (value === 0) return 'Disabled';
+    return `${value}${unit}`;
+}
 
 export default function Preferences() {
     const [settings, setSettings] = useState({ ...defaultSettings });
@@ -54,20 +67,20 @@ export default function Preferences() {
                     <div className="flex flex-col space-y-3">
                         <div className="flex flex-col">
                             <span className="text-sm font-semibold">Max history size</span>
-                            <span className="text-[11px] text-gnome-text-dim">Maximum items to keep in session</span>
+                            <span className="text-[11px] text-gnome-text-dim">Maximum items to keep in session (Ꝏ = unlimited)</span>
                         </div>
                         <div className="flex items-center space-x-4">
                             <input
                                 type="range"
-                                min="5"
-                                max="100"
-                                step="5"
+                                min={HISTORY_SIZE_MIN}
+                                max={UNLIMITED_HISTORY}
+                                step={HISTORY_SIZE_STEP}
                                 value={settings.maxHistorySize}
                                 onChange={(e) => handleChange('maxHistorySize', parseInt(e.target.value))}
                                 className="flex-1 accent-gnome-accent h-1.5 bg-gnome-border/30 rounded-lg appearance-none cursor-pointer"
                             />
-                            <span className="font-mono text-xs font-bold bg-gnome-border/20 px-2 py-1 rounded min-w-[32px] text-center">
-                                {settings.maxHistorySize}
+                            <span className="font-mono text-xs font-bold bg-gnome-border/20 px-2 py-1 rounded min-w-[64px] text-center">
+                                {formatLimit(settings.maxHistorySize, UNLIMITED_HISTORY)}
                             </span>
                         </div>
                     </div>
@@ -78,20 +91,20 @@ export default function Preferences() {
                     <div className="flex flex-col space-y-3">
                         <div className="flex flex-col">
                             <span className="text-sm font-semibold">Max text size</span>
-                            <span className="text-[11px] text-gnome-text-dim">Maximum text size to save (0 = no limit)</span>
+                            <span className="text-[11px] text-gnome-text-dim">Maximum text size to save (0 = off, Ꝏ = no limit)</span>
                         </div>
                         <div className="flex items-center space-x-4">
                             <input
                                 type="range"
                                 min="0"
-                                max="5000"
-                                step="100"
+                                max={UNLIMITED_SIZE_KB}
+                                step={SIZE_KB_STEP}
                                 value={settings.maxTextSize}
                                 onChange={(e) => handleChange('maxTextSize', parseInt(e.target.value))}
                                 className="flex-1 accent-gnome-accent h-1.5 bg-gnome-border/30 rounded-lg appearance-none cursor-pointer"
                             />
-                            <span className="font-mono text-xs font-bold bg-gnome-border/20 px-2 py-1 rounded min-w-[48px] text-center">
-                                {settings.maxTextSize === 0 ? 'No limit' : `${settings.maxTextSize}KB`}
+                            <span className="font-mono text-xs font-bold bg-gnome-border/20 px-2 py-1 rounded min-w-[64px] text-center">
+                                {formatLimit(settings.maxTextSize, UNLIMITED_SIZE_KB, 'KB')}
                             </span>
                         </div>
                     </div>
@@ -101,20 +114,20 @@ export default function Preferences() {
                     <div className="flex flex-col space-y-3">
                         <div className="flex flex-col">
                             <span className="text-sm font-semibold">Max image size</span>
-                            <span className="text-[11px] text-gnome-text-dim">Maximum image size to save (0 = no limit)</span>
+                            <span className="text-[11px] text-gnome-text-dim">Maximum image size to save (0 = off, Ꝏ = no limit)</span>
                         </div>
                         <div className="flex items-center space-x-4">
                             <input
                                 type="range"
                                 min="0"
-                                max="5000"
-                                step="100"
+                                max={UNLIMITED_SIZE_KB}
+                                step={SIZE_KB_STEP}
                                 value={settings.maxImageSize}
                                 onChange={(e) => handleChange('maxImageSize', parseInt(e.target.value))}
                                 className="flex-1 accent-gnome-accent h-1.5 bg-gnome-border/30 rounded-lg appearance-none cursor-pointer"
                             />
-                            <span className="font-mono text-xs font-bold bg-gnome-border/20 px-2 py-1 rounded min-w-[48px] text-center">
-                                {settings.maxImageSize === 0 ? 'No limit' : `${settings.maxImageSize}KB`}
+                            <span className="font-mono text-xs font-bold bg-gnome-border/20 px-2 py-1 rounded min-w-[64px] text-center">
+                                {formatLimit(settings.maxImageSize, UNLIMITED_SIZE_KB, 'KB')}
                             </span>
                         </div>
                     </div>
