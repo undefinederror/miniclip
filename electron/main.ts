@@ -6,7 +6,7 @@ import fs from 'node:fs'
 import { spawn } from 'node:child_process'
 import Database from 'better-sqlite3'
 import crypto from 'crypto'
-import { type Settings, defaultSettings, SETTINGS_VERSION, UNLIMITED_SIZE_KB, isUnlimitedHistory, isUnlimitedSizeKb } from '../src/shared/settings'
+import { type Settings, defaultSettings, SETTINGS_VERSION, UNLIMITED, SIZE_SLIDER_MAX, HISTORY_SLIDER_MAX } from '../src/shared/settings'
 import log from 'electron-log/main'
 import { screen } from 'electron'
 
@@ -83,6 +83,7 @@ interface ClipboardHistoryRow {
   original_format?: string | null
   created_at: string
   hash?: string | null
+  pixel_hash?: string | null
   pinned?: number
   sort_time?: number
 }
@@ -167,6 +168,14 @@ function getDb(): Database.Database {
   } catch (e) {
     // Ignore if column already exists
   }
+
+  // Migration: add pixel_hash column (lossless signature of the decoded image,
+  // used to recognise an image re-copied from history after re-encoding)
+  try {
+    db.exec('ALTER TABLE clipboard_history ADD COLUMN pixel_hash TEXT')
+  } catch (e) {
+    // Ignore if column already exists
+  }
   // Backfill sort_time for existing rows using id (monotonic proxy for time).
   // New rows will use Date.now() which is much larger, preserving relative order.
   try {
@@ -182,14 +191,19 @@ function migrateSettings(raw: Partial<Settings>): { settings: Settings; migrated
   let migrated = false
   // v1 (≤ 1.5.0) used 0 to mean "no limit" for the text/image size caps
   // because 0 was the slider minimum. v2 redefines 0 as "disabled" and adds
-  // an extra top slider stop (Ꝏ) for unlimited, so remap old zeros once.
+  // an extra top slider stop (Ꝏ) that maps to UNLIMITED (-1).
   const version = typeof raw.settingsVersion === 'number' ? raw.settingsVersion : 1
   if (version < SETTINGS_VERSION) {
-    if (raw.maxTextSize === 0) raw.maxTextSize = UNLIMITED_SIZE_KB
-    if (raw.maxImageSize === 0) raw.maxImageSize = UNLIMITED_SIZE_KB
+    if (raw.maxTextSize === 0) raw.maxTextSize = UNLIMITED
+    if (raw.maxImageSize === 0) raw.maxImageSize = UNLIMITED
     raw.settingsVersion = SETTINGS_VERSION
     migrated = true
   }
+  // Normalize the top-slider-stop values written by pre-release 1.6.0 builds.
+  // They are not reachable as finite choices, so they can only be that sentinel.
+  if (raw.maxTextSize === SIZE_SLIDER_MAX) { raw.maxTextSize = UNLIMITED; migrated = true }
+  if (raw.maxImageSize === SIZE_SLIDER_MAX) { raw.maxImageSize = UNLIMITED; migrated = true }
+  if (raw.maxHistorySize === HISTORY_SLIDER_MAX) { raw.maxHistorySize = UNLIMITED; migrated = true }
   return { settings: { ...defaultSettings, ...raw }, migrated }
 }
 
@@ -200,7 +214,7 @@ function getSettings(): Settings {
       const { settings, migrated } = migrateSettings(raw)
       if (migrated) {
         fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2))
-        log.info('Migrated settings to v2: 0 = no limit -> unlimited (Ꝏ)')
+        log.info('Migrated settings to v2 (unlimited = -1)')
       }
       return settings
     }
@@ -211,20 +225,22 @@ function getSettings(): Settings {
 }
 
 function trimHistory(maxSize: number) {
-  // 0 = disabled, top slider stop (Ꝏ) = unlimited: never trim in those modes.
+  // 0 = disabled, -1 (Ꝏ) = unlimited: never trim in those modes.
   // (History's slider minimum is 5, so 0 only comes from a hand-edited setting.)
-  if (maxSize <= 0 || isUnlimitedHistory(maxSize)) return
+  if (maxSize <= 0) return
   try {
     const db = getDb()
     // Only count non-pinned items toward the size limit.
     // Pinned items are exempt and never trimmed.
+    // Survivors are picked by sort_time (the same order the UI displays), so a
+    // deduped/bumped entry is not trimmed as "old" based on its insert id.
     const rowsToDelete = db.prepare<[number], ClipboardHistoryRow>(
       `SELECT id, content, content_type FROM clipboard_history
        WHERE pinned = 0
          AND id NOT IN (
            SELECT id FROM clipboard_history
            WHERE pinned = 0
-           ORDER BY id DESC LIMIT ?
+           ORDER BY sort_time DESC LIMIT ?
          )`
     ).all(maxSize)
     for (const row of rowsToDelete) {
@@ -247,6 +263,25 @@ async function writeImageToClipboard(buffer: Buffer) {
   const png = nativeImage.createFromBuffer(buffer).toPNG()
   const blob = new Blob([new Uint8Array(png)], { type: 'image/png' })
   await clipboard.write([new ElectronClipboardItem({ 'image/png': blob })])
+}
+
+// Lossless signature of the decoded pixels. Unlike a hash of the encoded
+// bytes, this survives re-encoding (JPEG <-> PNG), so an image copied out of
+// the history and re-captured from the clipboard is recognised as the same
+// picture and bumped instead of being inserted as a duplicate. It must be
+// computed from the image *as stored* (decoded), because storing is lossy.
+function computePixelHash(image: Electron.NativeImage): string | null {
+  try {
+    const { width, height } = image.getSize()
+    if (!width || !height) return null
+    return crypto.createHash('md5')
+      .update(`${width}x${height}:`)
+      .update(image.toBitmap())
+      .digest('hex')
+  } catch (e) {
+    log.error('Failed to compute image pixel hash:', e)
+    return null
+  }
 }
 
 function saveSettings(settings: Settings) {
@@ -628,8 +663,8 @@ app.whenReady().then(() => {
          CASE WHEN pinned = 0 THEN sort_time END DESC
        LIMIT ?`
     )
-    // The top slider stop (Ꝏ) means unlimited; SQLite LIMIT -1 returns all rows.
-    const rows = stmt.all(isUnlimitedHistory(settings.maxHistorySize) ? -1 : settings.maxHistorySize)
+    // UNLIMITED (-1) is passed straight through: SQLite LIMIT -1 returns all rows.
+    const rows = stmt.all(settings.maxHistorySize)
     const IMAGES_DIR = path.join(app.getPath('userData'), 'images')
 
     return rows.map(row => {
@@ -675,15 +710,33 @@ app.whenReady().then(() => {
         // Handle image copying using raw image data
         log.info('Copying image from database, ID:', itemId)
 
-        // Only reset lastImageHash for non-pinned items so the clipboard monitor
-        // will detect the re-written image as new content and re-insert it at the top.
-        // For pinned items, we keep the hash so the monitor skips re-insertion
-        // (the pinned item stays in place and isn't deleted).
-        if (!row.pinned) {
-          lastImageHash = ''
+        // Reset the observed clipboard state so the monitor re-evaluates the
+        // re-written image on its next poll; pixel-hash dedupe then recognises
+        // it as this same row instead of inserting a duplicate.
+        lastRawHash = ''
+
+        // Backfill the pixel hash for rows captured before the column existed,
+        // so dedupe can still match the re-encoded clipboard image.
+        if (row.content.startsWith('miniclip-img://')) {
+          try {
+            const filename = new URL(row.content).hostname
+            const filepath = path.join(app.getPath('userData'), 'images', filename)
+            if (!row.pixel_hash && fs.existsSync(filepath)) {
+              const pixelHash = computePixelHash(nativeImage.createFromBuffer(fs.readFileSync(filepath)))
+              if (pixelHash) {
+                getDb().prepare('UPDATE clipboard_history SET pixel_hash = ? WHERE id = ?').run(pixelHash, row.id)
+              }
+            }
+          } catch (e) { log.error('Failed to backfill image pixel hash:', e) }
         }
 
-
+        // Move the row immediately: the poller may skip the re-written image
+        // when the clipboard bytes are unchanged, and pinned rows never move.
+        if (!row.pinned) {
+          getDb().prepare('UPDATE clipboard_history SET sort_time = ? WHERE id = ?').run(Date.now(), row.id)
+          win?.webContents.send('clipboard-change', row.content)
+          log.info('Image moved to top of unpinned')
+        }
 
         if (row.content.startsWith('miniclip-img://')) {
           try {
@@ -713,7 +766,10 @@ app.whenReady().then(() => {
           log.error('Failed to create image from data URL')
         }
       } else {
-        // Handle text copying
+        // Handle text copying. Reset the observed state so the monitor
+        // re-evaluates on its next poll even if the text equals lastText;
+        // dedupe then bumps the existing row instead of inserting a copy.
+        lastText = ''
         await clipboard.writeText(row.content)
         log.info('Successfully copied text from database')
       }
@@ -789,18 +845,16 @@ app.whenReady().then(() => {
   })
 
   // --- Clipboard Monitoring ---
+  // Electron has no clipboard-change event, so we poll and compare against the
+  // last observed clipboard state. These are change detectors only -- history
+  // membership is checked against the DB whenever the clipboard changes.
   let lastText = ''
-  let lastImageHash = ''
   let lastRawHash = ''
 
   try {
-    const lastItem = getDb().prepare<[], ClipboardHistoryRow>('SELECT content, content_type, hash FROM clipboard_history ORDER BY id DESC LIMIT 1').get()
-    if (lastItem) {
-      if (lastItem.content_type === 'text') {
-        lastText = lastItem.content
-      } else if (lastItem.content_type === 'image') {
-        lastImageHash = lastItem.hash || ''
-      }
+    const lastItem = getDb().prepare<[], ClipboardHistoryRow>('SELECT content, content_type FROM clipboard_history ORDER BY id DESC LIMIT 1').get()
+    if (lastItem && lastItem.content_type === 'text') {
+      lastText = lastItem.content
     }
   } catch (e) {
     log.error('Failed to init last state from DB:', e)
@@ -836,7 +890,7 @@ app.whenReady().then(() => {
 
         // History disabled (maxHistorySize = 0) or image capture disabled
         // (maxImageSize = 0): skip before converting/writing anything.
-        if (settings.maxHistorySize <= 0) {
+        if (settings.maxHistorySize === 0) {
           log.debug('History disabled (maxHistorySize=0), skipping image')
           return
         }
@@ -845,57 +899,83 @@ app.whenReady().then(() => {
           return
         }
 
-        // Check image size limit (top slider stop = unlimited)
+        // Check image size limit (0 = disabled handled above, -1 = unlimited)
         const imageSizeKB = imageData.length / 1024
-        if (!isUnlimitedSizeKb(settings.maxImageSize) && imageSizeKB > settings.maxImageSize) {
+        if (settings.maxImageSize > 0 && imageSizeKB > settings.maxImageSize) {
           log.info(`Image too large (${imageSizeKB.toFixed(2)}KB > ${settings.maxImageSize}KB), skipping`)
           return
         }
 
-        // Save image to disk and store the custom protocol URL in DB. Convert
-        // to JPEG to reduce storage size (fullscreen screenshots compress from
-        // ~1MB PNG to ~0.3MB). Fall back to raw bytes if nativeImage can't
-        // decode the format.
+        // The clipboard now holds an image, so any pending text is stale.
+        lastText = ''
+
+        // Convert to JPEG to reduce storage size (fullscreen screenshots
+        // compress from ~1MB PNG to ~0.3MB). Fall back to raw bytes if
+        // nativeImage can't decode the format.
         const nativeImg = nativeImage.createFromBuffer(imageData)
         const jpeg = nativeImg.isEmpty() ? Buffer.alloc(0) : nativeImg.toJPEG(90)
         const isJpeg = jpeg.length > 0
         const stored = isJpeg ? jpeg : imageData
 
-        // imageHash is an expensive comparison between image pixels that spots
-        // even different screenshots of the same image.
+        // Two signatures are used for dedupe: the hash of the stored bytes
+        // (matches identical re-copies, including metadata-only changes) and a
+        // lossless pixel hash (survives the JPEG/PNG round-trip that copying
+        // an entry from history goes through). The comparison uses the pixels
+        // of the image on the clipboard; the stored signature uses the pixels
+        // of the image as saved, since the JPEG re-encode is lossy and they
+        // differ by exactly one decode/encode round-trip.
         const imageHash = crypto.createHash('md5').update(stored).digest('hex')
+        const clipboardPixelHash = computePixelHash(nativeImg)
+        const storedImage = nativeImage.createFromBuffer(stored)
+        const storedPixelHash = computePixelHash(storedImage.isEmpty() ? nativeImg : storedImage)
 
-        if (imageHash !== lastImageHash) {
-          lastImageHash = imageHash
-          lastText = ''
+        try {
+          const db = getDb()
+          // Dedupe against the whole history: a repeat of an unpinned image is
+          // bumped to the top of the unpinned section, a pinned match is left
+          // untouched, and no duplicate row (or image file) is created.
+          const existing = db.prepare<[string, string | null], ClipboardHistoryRow>(
+            `SELECT id, content, pinned FROM clipboard_history
+             WHERE content_type = 'image'
+               AND (hash = ? OR (pixel_hash IS NOT NULL AND pixel_hash = ?))
+             ORDER BY pinned ASC, sort_time DESC LIMIT 1`
+          ).get(imageHash, clipboardPixelHash)
 
-          try {
-            const IMAGES_DIR = path.join(app.getPath('userData'), 'images')
-            if (!fs.existsSync(IMAGES_DIR)) fs.mkdirSync(IMAGES_DIR, { recursive: true })
-
-            const filename = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${isJpeg ? 'jpg' : 'png'}`
-            const filepath = path.join(IMAGES_DIR, filename)
-            fs.writeFileSync(filepath, stored)
-
-            const imgUrl = `miniclip-img://${filename}`
-            const format = isJpeg ? 'image/jpeg' : 'image/png'
-
-            const stmt = getDb().prepare('INSERT INTO clipboard_history (content, content_type, original_format, hash, sort_time) VALUES (?, ?, ?, ?, ?)')
-            stmt.run(imgUrl, 'image', format, imageHash, Date.now())
-
-            // Always trim DB and associated files
-            trimHistory(settings.maxHistorySize)
-
-            // Notify Renderer with the protocol URL instead of base64
-            win?.webContents.send('clipboard-change', imgUrl)
-            const storedKB = stored.length / 1024
-            log.info(`Image saved to clipboard history (${storedKB.toFixed(1)}KB) -> ${filename}`)
-          } catch (e) {
-            log.error('DB Image Insert Error:', e)
+          if (existing) {
+            if (existing.pinned !== 1) {
+              db.prepare('UPDATE clipboard_history SET sort_time = ? WHERE id = ?').run(Date.now(), existing.id)
+              win?.webContents.send('clipboard-change', existing.content)
+              log.info('Image already in history, moved to top of unpinned')
+            }
+            return
           }
+
+          // New image: save it to disk and store the custom protocol URL in DB.
+          const IMAGES_DIR = path.join(app.getPath('userData'), 'images')
+          if (!fs.existsSync(IMAGES_DIR)) fs.mkdirSync(IMAGES_DIR, { recursive: true })
+
+          const filename = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${isJpeg ? 'jpg' : 'png'}`
+          const filepath = path.join(IMAGES_DIR, filename)
+          fs.writeFileSync(filepath, stored)
+
+          const imgUrl = `miniclip-img://${filename}`
+          const format = isJpeg ? 'image/jpeg' : 'image/png'
+
+          const stmt = db.prepare('INSERT INTO clipboard_history (content, content_type, original_format, hash, pixel_hash, sort_time) VALUES (?, ?, ?, ?, ?, ?)')
+          stmt.run(imgUrl, 'image', format, imageHash, storedPixelHash, Date.now())
+
+          // Always trim DB and associated files
+          trimHistory(settings.maxHistorySize)
+
+          // Notify Renderer with the protocol URL instead of base64
+          win?.webContents.send('clipboard-change', imgUrl)
+          const storedKB = stored.length / 1024
+          log.info(`Image saved to clipboard history (${storedKB.toFixed(1)}KB) -> ${filename}`)
+        } catch (e) {
+          log.error('DB Image Insert Error:', e)
         }
       }
-      // Handle text content (only if no ifmage)
+      // Handle text content (only if no image)
       else if (text && text !== lastText) {
         lastText = text
         // Ignore whitespace-only captures (e.g. empty-but-indented lines in code).
@@ -905,7 +985,7 @@ app.whenReady().then(() => {
 
         // History disabled (maxHistorySize = 0) or text capture disabled
         // (maxTextSize = 0): skip storing anything.
-        if (settings.maxHistorySize <= 0) {
+        if (settings.maxHistorySize === 0) {
           log.debug('History disabled (maxHistorySize=0), skipping text')
           return
         }
@@ -914,17 +994,36 @@ app.whenReady().then(() => {
           return
         }
 
-        // maxTextSize is expressed in KB, matching maxImageSize.
-        // The top slider stop (Ꝏ) means unlimited.
+        // maxTextSize is expressed in KB, matching maxImageSize
+        // (0 = disabled handled above, -1 = unlimited).
         const textSizeKB = Buffer.byteLength(text, 'utf-8') / 1024
-        if (!isUnlimitedSizeKb(settings.maxTextSize) && textSizeKB > settings.maxTextSize) {
+        if (settings.maxTextSize > 0 && textSizeKB > settings.maxTextSize) {
           log.info(`Text too large (${textSizeKB.toFixed(1)}KB > ${settings.maxTextSize}KB), skipping`)
           return
         }
 
-        // Save text to DB
         try {
-          const stmt = getDb().prepare('INSERT INTO clipboard_history (content, content_type, sort_time) VALUES (?, ?, ?)')
+          const db = getDb()
+          // Dedupe against the whole history: a repeat of an unpinned text is
+          // bumped to the top of the unpinned section, a pinned match is left
+          // untouched, and no duplicate row is created. Older duplicate rows
+          // already in the DB are intentionally not removed.
+          const existing = db.prepare<[string], ClipboardHistoryRow>(
+            `SELECT id, pinned FROM clipboard_history
+             WHERE content_type = 'text' AND content = ?
+             ORDER BY pinned ASC, sort_time DESC LIMIT 1`
+          ).get(text)
+
+          if (existing) {
+            if (existing.pinned !== 1) {
+              db.prepare('UPDATE clipboard_history SET sort_time = ? WHERE id = ?').run(Date.now(), existing.id)
+              win?.webContents.send('clipboard-change', text)
+              log.info('Text already in history, moved to top of unpinned')
+            }
+            return
+          }
+
+          const stmt = db.prepare('INSERT INTO clipboard_history (content, content_type, sort_time) VALUES (?, ?, ?)')
           stmt.run(text, 'text', Date.now())
 
           // Always trim DB by default

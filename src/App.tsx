@@ -66,14 +66,10 @@ function App() {
       // The main process will handle both text and image copying logic
       await window.electronAPI.copyToClipboard(item.id);
 
-      // For non-pinned items: delete from history after copying.
-      // The clipboard monitor will detect the re-written content,
-      // re-insert it at the top, and fire onClipboardChange which
-      // triggers refreshItems() automatically.
-      // Pinned items stay in place and are not deleted.
-      if (!item.pinned) {
-        await window.electronAPI.deleteHistoryItem(item.id);
-      }
+      // The clipboard monitor detects the re-written content and dedupes it
+      // against history: an existing unpinned row is bumped to the top (a
+      // pinned row stays put) and no duplicate is created. It then fires
+      // onClipboardChange, which triggers refreshItems() automatically.
 
       const settings = await window.electronAPI.getSettings();
       if (settings.autoCloseOnSelect) {

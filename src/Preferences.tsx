@@ -3,15 +3,21 @@ import {
     defaultSettings,
     HISTORY_SIZE_MIN,
     HISTORY_SIZE_STEP,
+    HISTORY_SLIDER_MAX,
     SIZE_KB_STEP,
-    UNLIMITED_HISTORY,
-    UNLIMITED_SIZE_KB,
+    SIZE_SLIDER_MAX,
+    UNLIMITED,
 } from './shared/settings';
 
-function formatLimit(value: number, unlimitedAt: number, unit = ''): string {
-    if (value >= unlimitedAt) return 'Ꝏ';
+function formatLimit(value: number, unit = ''): string {
+    if (value < 0) return 'Ꝏ';
     if (value === 0) return 'Disabled';
     return `${value}${unit}`;
+}
+
+// UNLIMITED (-1) is displayed at the extra top slider stop.
+function toSliderValue(value: number, sliderMax: number): number {
+    return value < 0 ? sliderMax : Math.min(value, sliderMax);
 }
 
 export default function Preferences() {
@@ -73,14 +79,17 @@ export default function Preferences() {
                             <input
                                 type="range"
                                 min={HISTORY_SIZE_MIN}
-                                max={UNLIMITED_HISTORY}
+                                max={HISTORY_SLIDER_MAX}
                                 step={HISTORY_SIZE_STEP}
-                                value={settings.maxHistorySize}
-                                onChange={(e) => handleChange('maxHistorySize', parseInt(e.target.value))}
+                                value={toSliderValue(settings.maxHistorySize, HISTORY_SLIDER_MAX)}
+                                onChange={(e) => {
+                                    const value = parseInt(e.target.value);
+                                    handleChange('maxHistorySize', value >= HISTORY_SLIDER_MAX ? UNLIMITED : value);
+                                }}
                                 className="flex-1 accent-gnome-accent h-1.5 bg-gnome-border/30 rounded-lg appearance-none cursor-pointer"
                             />
                             <span className="font-mono text-xs font-bold bg-gnome-border/20 px-2 py-1 rounded min-w-[64px] text-center">
-                                {formatLimit(settings.maxHistorySize, UNLIMITED_HISTORY)}
+                                {formatLimit(settings.maxHistorySize)}
                             </span>
                         </div>
                     </div>
@@ -97,14 +106,17 @@ export default function Preferences() {
                             <input
                                 type="range"
                                 min="0"
-                                max={UNLIMITED_SIZE_KB}
+                                max={SIZE_SLIDER_MAX}
                                 step={SIZE_KB_STEP}
-                                value={settings.maxTextSize}
-                                onChange={(e) => handleChange('maxTextSize', parseInt(e.target.value))}
+                                value={toSliderValue(settings.maxTextSize, SIZE_SLIDER_MAX)}
+                                onChange={(e) => {
+                                    const value = parseInt(e.target.value);
+                                    handleChange('maxTextSize', value >= SIZE_SLIDER_MAX ? UNLIMITED : value);
+                                }}
                                 className="flex-1 accent-gnome-accent h-1.5 bg-gnome-border/30 rounded-lg appearance-none cursor-pointer"
                             />
                             <span className="font-mono text-xs font-bold bg-gnome-border/20 px-2 py-1 rounded min-w-[64px] text-center">
-                                {formatLimit(settings.maxTextSize, UNLIMITED_SIZE_KB, 'KB')}
+                                {formatLimit(settings.maxTextSize, 'KB')}
                             </span>
                         </div>
                     </div>
@@ -120,14 +132,17 @@ export default function Preferences() {
                             <input
                                 type="range"
                                 min="0"
-                                max={UNLIMITED_SIZE_KB}
+                                max={SIZE_SLIDER_MAX}
                                 step={SIZE_KB_STEP}
-                                value={settings.maxImageSize}
-                                onChange={(e) => handleChange('maxImageSize', parseInt(e.target.value))}
+                                value={toSliderValue(settings.maxImageSize, SIZE_SLIDER_MAX)}
+                                onChange={(e) => {
+                                    const value = parseInt(e.target.value);
+                                    handleChange('maxImageSize', value >= SIZE_SLIDER_MAX ? UNLIMITED : value);
+                                }}
                                 className="flex-1 accent-gnome-accent h-1.5 bg-gnome-border/30 rounded-lg appearance-none cursor-pointer"
                             />
                             <span className="font-mono text-xs font-bold bg-gnome-border/20 px-2 py-1 rounded min-w-[64px] text-center">
-                                {formatLimit(settings.maxImageSize, UNLIMITED_SIZE_KB, 'KB')}
+                                {formatLimit(settings.maxImageSize, 'KB')}
                             </span>
                         </div>
                     </div>
