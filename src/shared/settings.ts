@@ -39,3 +39,37 @@ export const defaultSettings: Settings = {
     maxImageSize: UNLIMITED, // -1 = no limit (Ꝏ)
     maxTextSize: UNLIMITED,  // -1 = no limit (Ꝏ)
 }
+
+export function formatLimit(value: number, unit = ''): string {
+    if (value < 0) return 'Ꝏ'
+    if (value === 0) return 'Disabled'
+    return `${value}${unit}`
+}
+
+// UNLIMITED (-1) is displayed at the extra top slider stop.
+export function toSliderValue(value: number, sliderMax: number): number {
+    return value < 0 ? sliderMax : Math.min(value, sliderMax)
+}
+
+// Migrate persisted settings from older versions. Kept pure (no logging or
+// file access) so it can be unit-tested; callers persist the result when
+// `migrated` is true.
+export function migrateSettings(raw: Partial<Settings>): { settings: Settings; migrated: boolean } {
+    let migrated = false
+    // v1 (≤ 1.5.0) used 0 to mean "no limit" for the text/image size caps
+    // because 0 was the slider minimum. v2 redefines 0 as "disabled" and adds
+    // an extra top slider stop (Ꝏ) that maps to UNLIMITED (-1).
+    const version = typeof raw.settingsVersion === 'number' ? raw.settingsVersion : 1
+    if (version < SETTINGS_VERSION) {
+        if (raw.maxTextSize === 0) raw.maxTextSize = UNLIMITED
+        if (raw.maxImageSize === 0) raw.maxImageSize = UNLIMITED
+        raw.settingsVersion = SETTINGS_VERSION
+        migrated = true
+    }
+    // Normalize the top-slider-stop values written by pre-release 1.6.0 builds.
+    // They are not reachable as finite choices, so they can only be that sentinel.
+    if (raw.maxTextSize === SIZE_SLIDER_MAX) { raw.maxTextSize = UNLIMITED; migrated = true }
+    if (raw.maxImageSize === SIZE_SLIDER_MAX) { raw.maxImageSize = UNLIMITED; migrated = true }
+    if (raw.maxHistorySize === HISTORY_SLIDER_MAX) { raw.maxHistorySize = UNLIMITED; migrated = true }
+    return { settings: { ...defaultSettings, ...raw }, migrated }
+}

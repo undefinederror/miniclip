@@ -5,7 +5,7 @@ import type { Settings } from '../src/shared/settings'
 contextBridge.exposeInMainWorld('electronAPI', {
   isSnap: !!process.env.SNAP_NAME,
   onClipboardChange: (callback: (text: string) => void) => {
-    const subscription = (_event: any, text: string) => callback(text)
+    const subscription = (_event: Electron.IpcRendererEvent, text: string) => callback(text)
     ipcRenderer.on('clipboard-change', subscription)
     return () => {
       ipcRenderer.removeListener('clipboard-change', subscription)

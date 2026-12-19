@@ -1,24 +1,16 @@
 import { useEffect, useState } from 'react';
 import {
     defaultSettings,
+    formatLimit,
     HISTORY_SIZE_MIN,
     HISTORY_SIZE_STEP,
     HISTORY_SLIDER_MAX,
     SIZE_KB_STEP,
     SIZE_SLIDER_MAX,
+    toSliderValue,
     UNLIMITED,
+    type Settings,
 } from './shared/settings';
-
-function formatLimit(value: number, unit = ''): string {
-    if (value < 0) return 'Ꝏ';
-    if (value === 0) return 'Disabled';
-    return `${value}${unit}`;
-}
-
-// UNLIMITED (-1) is displayed at the extra top slider stop.
-function toSliderValue(value: number, sliderMax: number): number {
-    return value < 0 ? sliderMax : Math.min(value, sliderMax);
-}
 
 export default function Preferences() {
     const [settings, setSettings] = useState({ ...defaultSettings });
@@ -27,11 +19,11 @@ export default function Preferences() {
         window.electronAPI.getSettings().then(setSettings);
     }, []);
 
-    const handleChange = (key: string, value: any) => {
+    function handleChange<K extends keyof Settings>(key: K, value: Settings[K]) {
         const newSettings = { ...settings, [key]: value };
         setSettings(newSettings);
         window.electronAPI.setSettings(newSettings);
-    };
+    }
 
     return (
         <div className="h-screen w-full bg-gnome-bg text-gnome-text p-3 font-sans select-none overflow-hidden flex flex-col">

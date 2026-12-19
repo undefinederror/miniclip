@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useCallback } from "react";
+import { useEffect, useState, useRef } from "react";
 import { PinIcon } from "./PinIcon";
 
 // Interface definitions moved to vite-env.d.ts
@@ -20,17 +20,17 @@ function App() {
     }
   };
 
-  const focusInput = useCallback(() => {
+  const focusInput = () => {
     setSelectedIndex(-1);
     inputRef.current?.focus();
-  }, []);
+  };
 
   useEffect(() => {
     refreshItems();
 
     // Listen for clipboard changes
     // returns a cleanup function
-    const unsubscribeClipboard = window.electronAPI.onClipboardChange((_) => {
+    const unsubscribeClipboard = window.electronAPI.onClipboardChange(() => {
       refreshItems();
     });
 

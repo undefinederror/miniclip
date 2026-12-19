@@ -6,8 +6,10 @@ import fs from 'node:fs'
 import { spawn } from 'node:child_process'
 import Database from 'better-sqlite3'
 import crypto from 'crypto'
-import { type Settings, defaultSettings, SETTINGS_VERSION, UNLIMITED, SIZE_SLIDER_MAX, HISTORY_SLIDER_MAX } from '../src/shared/settings'
+import { type Settings, defaultSettings, migrateSettings } from '../src/shared/settings'
 import { createClipboardWatcher, type ClipboardReadResult, type ClipboardImagePayload } from './clipboard-watcher'
+import { openDatabase } from './db'
+import { bumpToTop, findImageDuplicate, findTextDuplicate, insertImage, insertText, selectTrimCandidates } from './history-store'
 import log from 'electron-log/main'
 import { screen } from 'electron'
 
@@ -125,87 +127,8 @@ function getDb(): Database.Database {
   // instead of accumulating in RAM (was :memory: — caused OOM kills)
   const dbPath = path.join(app.getPath('userData'), 'clipboard_history.db')
   log.info(`Opening DB at: ${dbPath}`)
-  db = new Database(dbPath)
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS clipboard_history (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      content TEXT NOT NULL,
-      timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-      content_type TEXT DEFAULT 'text',
-      original_format TEXT
-    )
-  `)
-
-  // Migration for existing data
-  try {
-    db.prepare('UPDATE clipboard_history SET content_type = ? WHERE content_type IS NULL').run('text')
-  } catch (e) {
-    log.info('Migration completed or not needed:', e)
-  }
-
-  try {
-    db.exec('ALTER TABLE clipboard_history ADD COLUMN hash TEXT')
-  } catch (e) {
-    // Ignore if column already exists
-  }
-
-  // Migration: drop unused image_data column
-  try {
-    db.exec('ALTER TABLE clipboard_history DROP COLUMN image_data')
-  } catch (e) {
-    // Ignore if column doesn't exist or already dropped
-  }
-
-  // Migration: add pinned column
-  try {
-    db.exec('ALTER TABLE clipboard_history ADD COLUMN pinned INTEGER DEFAULT 0')
-  } catch (e) {
-    // Ignore if column already exists
-  }
-
-  // Migration: add sort_time column (epoch ms, used to order pinned/unpinned)
-  try {
-    db.exec('ALTER TABLE clipboard_history ADD COLUMN sort_time INTEGER')
-  } catch (e) {
-    // Ignore if column already exists
-  }
-
-  // Migration: add pixel_hash column (lossless signature of the decoded image,
-  // used to recognise an image re-copied from history after re-encoding)
-  try {
-    db.exec('ALTER TABLE clipboard_history ADD COLUMN pixel_hash TEXT')
-  } catch (e) {
-    // Ignore if column already exists
-  }
-  // Backfill sort_time for existing rows using id (monotonic proxy for time).
-  // New rows will use Date.now() which is much larger, preserving relative order.
-  try {
-    db.prepare('UPDATE clipboard_history SET sort_time = id WHERE sort_time IS NULL').run()
-  } catch (e) {
-    log.error('Failed to backfill sort_time', e)
-  }
-
+  db = openDatabase(dbPath, { onError: (message, error) => log.error(message, error) })
   return db
-}
-
-function migrateSettings(raw: Partial<Settings>): { settings: Settings; migrated: boolean } {
-  let migrated = false
-  // v1 (≤ 1.5.0) used 0 to mean "no limit" for the text/image size caps
-  // because 0 was the slider minimum. v2 redefines 0 as "disabled" and adds
-  // an extra top slider stop (Ꝏ) that maps to UNLIMITED (-1).
-  const version = typeof raw.settingsVersion === 'number' ? raw.settingsVersion : 1
-  if (version < SETTINGS_VERSION) {
-    if (raw.maxTextSize === 0) raw.maxTextSize = UNLIMITED
-    if (raw.maxImageSize === 0) raw.maxImageSize = UNLIMITED
-    raw.settingsVersion = SETTINGS_VERSION
-    migrated = true
-  }
-  // Normalize the top-slider-stop values written by pre-release 1.6.0 builds.
-  // They are not reachable as finite choices, so they can only be that sentinel.
-  if (raw.maxTextSize === SIZE_SLIDER_MAX) { raw.maxTextSize = UNLIMITED; migrated = true }
-  if (raw.maxImageSize === SIZE_SLIDER_MAX) { raw.maxImageSize = UNLIMITED; migrated = true }
-  if (raw.maxHistorySize === HISTORY_SLIDER_MAX) { raw.maxHistorySize = UNLIMITED; migrated = true }
-  return { settings: { ...defaultSettings, ...raw }, migrated }
 }
 
 function getSettings(): Settings {
@@ -231,19 +154,10 @@ function trimHistory(maxSize: number) {
   if (maxSize <= 0) return
   try {
     const db = getDb()
-    // Only count non-pinned items toward the size limit.
-    // Pinned items are exempt and never trimmed.
     // Survivors are picked by sort_time (the same order the UI displays), so a
     // deduped/bumped entry is not trimmed as "old" based on its insert id.
-    const rowsToDelete = db.prepare<[number], ClipboardHistoryRow>(
-      `SELECT id, content, content_type FROM clipboard_history
-       WHERE pinned = 0
-         AND id NOT IN (
-           SELECT id FROM clipboard_history
-           WHERE pinned = 0
-           ORDER BY sort_time DESC LIMIT ?
-         )`
-    ).all(maxSize)
+    // Pinned items are exempt and never trimmed.
+    const rowsToDelete = selectTrimCandidates(db, maxSize)
     for (const row of rowsToDelete) {
       if (row.content_type === 'image' && row.content.startsWith('miniclip-img://')) {
         try {
@@ -353,16 +267,11 @@ async function handleClipboardImage({ buffer }: ClipboardImagePayload) {
     // Dedupe against the whole history: a repeat of an unpinned image is
     // bumped to the top of the unpinned section, a pinned match is left
     // untouched, and no duplicate row (or image file) is created.
-    const existing = db.prepare<[string, string | null], ClipboardHistoryRow>(
-      `SELECT id, content, pinned FROM clipboard_history
-       WHERE content_type = 'image'
-         AND (hash = ? OR (pixel_hash IS NOT NULL AND pixel_hash = ?))
-       ORDER BY pinned ASC, sort_time DESC LIMIT 1`
-    ).get(imageHash, clipboardPixelHash)
+    const existing = findImageDuplicate(db, imageHash, clipboardPixelHash)
 
     if (existing) {
       if (existing.pinned !== 1) {
-        db.prepare('UPDATE clipboard_history SET sort_time = ? WHERE id = ?').run(Date.now(), existing.id)
+        bumpToTop(db, existing.id)
         win?.webContents.send('clipboard-change', existing.content)
         log.info('Image already in history, moved to top of unpinned')
       }
@@ -380,8 +289,7 @@ async function handleClipboardImage({ buffer }: ClipboardImagePayload) {
     const imgUrl = `miniclip-img://${filename}`
     const format = isJpeg ? 'image/jpeg' : 'image/png'
 
-    const stmt = db.prepare('INSERT INTO clipboard_history (content, content_type, original_format, hash, pixel_hash, sort_time) VALUES (?, ?, ?, ?, ?, ?)')
-    stmt.run(imgUrl, 'image', format, imageHash, storedPixelHash, Date.now())
+    insertImage(db, { content: imgUrl, originalFormat: format, hash: imageHash, pixelHash: storedPixelHash })
 
     // Always trim DB and associated files
     trimHistory(settings.maxHistorySize)
@@ -426,23 +334,18 @@ async function handleClipboardText(text: string) {
     // bumped to the top of the unpinned section, a pinned match is left
     // untouched, and no duplicate row is created. Older duplicate rows
     // already in the DB are intentionally not removed.
-    const existing = db.prepare<[string], ClipboardHistoryRow>(
-      `SELECT id, pinned FROM clipboard_history
-       WHERE content_type = 'text' AND content = ?
-       ORDER BY pinned ASC, sort_time DESC LIMIT 1`
-    ).get(text)
+    const existing = findTextDuplicate(db, text)
 
     if (existing) {
       if (existing.pinned !== 1) {
-        db.prepare('UPDATE clipboard_history SET sort_time = ? WHERE id = ?').run(Date.now(), existing.id)
+        bumpToTop(db, existing.id)
         win?.webContents.send('clipboard-change', text)
         log.info('Text already in history, moved to top of unpinned')
       }
       return
     }
 
-    const stmt = db.prepare('INSERT INTO clipboard_history (content, content_type, sort_time) VALUES (?, ?, ?)')
-    stmt.run(text, 'text', Date.now())
+    insertText(db, text)
 
     // Always trim DB by default
     trimHistory(settings.maxHistorySize)
