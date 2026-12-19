@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process'
 import Database from 'better-sqlite3'
 import crypto from 'crypto'
 import { type Settings, defaultSettings, SETTINGS_VERSION, UNLIMITED, SIZE_SLIDER_MAX, HISTORY_SLIDER_MAX } from '../src/shared/settings'
+import { createClipboardWatcher, type ClipboardReadResult, type ClipboardImagePayload } from './clipboard-watcher'
 import log from 'electron-log/main'
 import { screen } from 'electron'
 
@@ -281,6 +282,176 @@ function computePixelHash(image: Electron.NativeImage): string | null {
   } catch (e) {
     log.error('Failed to compute image pixel hash:', e)
     return null
+  }
+}
+
+// --- Clipboard reader (injected into the watcher) ---
+
+async function readClipboard(): Promise<ClipboardReadResult> {
+  let image: Buffer | null = null
+  try {
+    const items = await clipboard.read()
+    for (const item of items) {
+      const imageType = item.types.find(t => t.startsWith('image/'))
+      if (imageType) {
+        const blob = await item.getType(imageType) as Blob
+        image = Buffer.from(await blob.arrayBuffer())
+        break
+      }
+    }
+  } catch (e) {
+    log.error('Clipboard image read error:', e)
+  }
+  return { text: await clipboard.readText(), image }
+}
+
+// --- Clipboard change handlers (called by the watcher) ---
+
+async function handleClipboardImage({ buffer }: ClipboardImagePayload) {
+  const settings = getSettings()
+
+  // History disabled (maxHistorySize = 0) or image capture disabled
+  // (maxImageSize = 0): skip before converting/writing anything.
+  if (settings.maxHistorySize === 0) {
+    log.debug('History disabled (maxHistorySize=0), skipping image')
+    return
+  }
+  if (settings.maxImageSize === 0) {
+    log.debug('Image capture disabled (maxImageSize=0), skipping')
+    return
+  }
+
+  // Check image size limit (0 = disabled handled above, -1 = unlimited)
+  const imageSizeKB = buffer.length / 1024
+  if (settings.maxImageSize > 0 && imageSizeKB > settings.maxImageSize) {
+    log.info(`Image too large (${imageSizeKB.toFixed(2)}KB > ${settings.maxImageSize}KB), skipping`)
+    return
+  }
+
+  // Convert to JPEG to reduce storage size (fullscreen screenshots compress
+  // from ~1MB PNG to ~0.3MB). Fall back to raw bytes if nativeImage can't
+  // decode the format.
+  const nativeImg = nativeImage.createFromBuffer(buffer)
+  const jpeg = nativeImg.isEmpty() ? Buffer.alloc(0) : nativeImg.toJPEG(90)
+  const isJpeg = jpeg.length > 0
+  const stored = isJpeg ? jpeg : buffer
+
+  // Two signatures are used for dedupe: the hash of the stored bytes
+  // (matches identical re-copies, including metadata-only changes) and a
+  // lossless pixel hash (survives the JPEG/PNG round-trip that copying
+  // an entry from history goes through). The comparison uses the pixels
+  // of the image on the clipboard; the stored signature uses the pixels
+  // of the image as saved, since the JPEG re-encode is lossy and they
+  // differ by exactly one decode/encode round-trip.
+  const imageHash = crypto.createHash('md5').update(stored).digest('hex')
+  const clipboardPixelHash = computePixelHash(nativeImg)
+  const storedImage = nativeImage.createFromBuffer(stored)
+  const storedPixelHash = computePixelHash(storedImage.isEmpty() ? nativeImg : storedImage)
+
+  try {
+    const db = getDb()
+    // Dedupe against the whole history: a repeat of an unpinned image is
+    // bumped to the top of the unpinned section, a pinned match is left
+    // untouched, and no duplicate row (or image file) is created.
+    const existing = db.prepare<[string, string | null], ClipboardHistoryRow>(
+      `SELECT id, content, pinned FROM clipboard_history
+       WHERE content_type = 'image'
+         AND (hash = ? OR (pixel_hash IS NOT NULL AND pixel_hash = ?))
+       ORDER BY pinned ASC, sort_time DESC LIMIT 1`
+    ).get(imageHash, clipboardPixelHash)
+
+    if (existing) {
+      if (existing.pinned !== 1) {
+        db.prepare('UPDATE clipboard_history SET sort_time = ? WHERE id = ?').run(Date.now(), existing.id)
+        win?.webContents.send('clipboard-change', existing.content)
+        log.info('Image already in history, moved to top of unpinned')
+      }
+      return
+    }
+
+    // New image: save it to disk and store the custom protocol URL in DB.
+    const IMAGES_DIR = path.join(app.getPath('userData'), 'images')
+    if (!fs.existsSync(IMAGES_DIR)) fs.mkdirSync(IMAGES_DIR, { recursive: true })
+
+    const filename = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${isJpeg ? 'jpg' : 'png'}`
+    const filepath = path.join(IMAGES_DIR, filename)
+    fs.writeFileSync(filepath, stored)
+
+    const imgUrl = `miniclip-img://${filename}`
+    const format = isJpeg ? 'image/jpeg' : 'image/png'
+
+    const stmt = db.prepare('INSERT INTO clipboard_history (content, content_type, original_format, hash, pixel_hash, sort_time) VALUES (?, ?, ?, ?, ?, ?)')
+    stmt.run(imgUrl, 'image', format, imageHash, storedPixelHash, Date.now())
+
+    // Always trim DB and associated files
+    trimHistory(settings.maxHistorySize)
+
+    // Notify Renderer with the protocol URL instead of base64
+    win?.webContents.send('clipboard-change', imgUrl)
+    const storedKB = stored.length / 1024
+    log.info(`Image saved to clipboard history (${storedKB.toFixed(1)}KB) -> ${filename}`)
+  } catch (e) {
+    log.error('DB Image Insert Error:', e)
+  }
+}
+
+async function handleClipboardText(text: string) {
+  // Ignore whitespace-only captures (e.g. empty-but-indented lines in code).
+  if (!text.trim()) return
+
+  const settings = getSettings()
+
+  // History disabled (maxHistorySize = 0) or text capture disabled
+  // (maxTextSize = 0): skip storing anything.
+  if (settings.maxHistorySize === 0) {
+    log.debug('History disabled (maxHistorySize=0), skipping text')
+    return
+  }
+  if (settings.maxTextSize === 0) {
+    log.debug('Text capture disabled (maxTextSize=0), skipping')
+    return
+  }
+
+  // maxTextSize is expressed in KB, matching maxImageSize
+  // (0 = disabled handled above, -1 = unlimited).
+  const textSizeKB = Buffer.byteLength(text, 'utf-8') / 1024
+  if (settings.maxTextSize > 0 && textSizeKB > settings.maxTextSize) {
+    log.info(`Text too large (${textSizeKB.toFixed(1)}KB > ${settings.maxTextSize}KB), skipping`)
+    return
+  }
+
+  try {
+    const db = getDb()
+    // Dedupe against the whole history: a repeat of an unpinned text is
+    // bumped to the top of the unpinned section, a pinned match is left
+    // untouched, and no duplicate row is created. Older duplicate rows
+    // already in the DB are intentionally not removed.
+    const existing = db.prepare<[string], ClipboardHistoryRow>(
+      `SELECT id, pinned FROM clipboard_history
+       WHERE content_type = 'text' AND content = ?
+       ORDER BY pinned ASC, sort_time DESC LIMIT 1`
+    ).get(text)
+
+    if (existing) {
+      if (existing.pinned !== 1) {
+        db.prepare('UPDATE clipboard_history SET sort_time = ? WHERE id = ?').run(Date.now(), existing.id)
+        win?.webContents.send('clipboard-change', text)
+        log.info('Text already in history, moved to top of unpinned')
+      }
+      return
+    }
+
+    const stmt = db.prepare('INSERT INTO clipboard_history (content, content_type, sort_time) VALUES (?, ?, ?)')
+    stmt.run(text, 'text', Date.now())
+
+    // Always trim DB by default
+    trimHistory(settings.maxHistorySize)
+
+    // Notify Renderer
+    win?.webContents.send('clipboard-change', text)
+    log.info('Text saved to clipboard history')
+  } catch (e) {
+    log.error('DB Insert Error:', e)
   }
 }
 
@@ -710,10 +881,10 @@ app.whenReady().then(() => {
         // Handle image copying using raw image data
         log.info('Copying image from database, ID:', itemId)
 
-        // Reset the observed clipboard state so the monitor re-evaluates the
+        // Reset the observed image state so the watcher re-evaluates the
         // re-written image on its next poll; pixel-hash dedupe then recognises
         // it as this same row instead of inserting a duplicate.
-        lastRawHash = ''
+        watcher.resetImage()
 
         // Backfill the pixel hash for rows captured before the column existed,
         // so dedupe can still match the re-encoded clipboard image.
@@ -766,11 +937,13 @@ app.whenReady().then(() => {
           log.error('Failed to create image from data URL')
         }
       } else {
-        // Handle text copying. Reset the observed state so the monitor
-        // re-evaluates on its next poll even if the text equals lastText;
-        // dedupe then bumps the existing row instead of inserting a copy.
-        lastText = ''
+        // Handle text copying. Reset the observed state so the watcher treats
+        // the re-written text as new (it may equal the last observed text),
+        // then evaluate immediately; dedupe bumps the existing row instead of
+        // inserting a copy.
+        watcher.resetText()
         await clipboard.writeText(row.content)
+        watcher.pollNow()
         log.info('Successfully copied text from database')
       }
     } catch (e) {
@@ -845,201 +1018,27 @@ app.whenReady().then(() => {
   })
 
   // --- Clipboard Monitoring ---
-  // Electron has no clipboard-change event, so we poll and compare against the
-  // last observed clipboard state. These are change detectors only -- history
-  // membership is checked against the DB whenever the clipboard changes.
-  let lastText = ''
-  let lastRawHash = ''
-
+  // Electron has no clipboard-change event, so the watcher polls and compares
+  // against the last observed clipboard state (see clipboard-watcher.ts).
+  let seededText = ''
   try {
     const lastItem = getDb().prepare<[], ClipboardHistoryRow>('SELECT content, content_type FROM clipboard_history ORDER BY id DESC LIMIT 1').get()
     if (lastItem && lastItem.content_type === 'text') {
-      lastText = lastItem.content
+      seededText = lastItem.content
     }
   } catch (e) {
     log.error('Failed to init last state from DB:', e)
   }
 
-  setInterval(async () => {
-    try {
-      let imageData: Buffer | null = null
-      try {
-        const items = await clipboard.read()
-        for (const item of items) {
-          const imageType = item.types.find(t => t.startsWith('image/'))
-          if (imageType) {
-            const blob = await item.getType(imageType) as Blob
-            imageData = Buffer.from(await blob.arrayBuffer())
-            break
-          }
-        }
-      } catch (e) {
-        log.error('Clipboard image read error:', e)
-      }
-
-      const text = await clipboard.readText()
-
-      if (imageData && imageData.length > 0) {
-        // rawHash is a cheap comparison that includes screenshot tools metadata
-        // and only spots when nothing changed in the clipboard.
-        const rawHash = crypto.createHash('md5').update(imageData).digest('hex')
-        if (rawHash === lastRawHash) return
-        lastRawHash = rawHash
-
-        const settings = getSettings()
-
-        // History disabled (maxHistorySize = 0) or image capture disabled
-        // (maxImageSize = 0): skip before converting/writing anything.
-        if (settings.maxHistorySize === 0) {
-          log.debug('History disabled (maxHistorySize=0), skipping image')
-          return
-        }
-        if (settings.maxImageSize === 0) {
-          log.debug('Image capture disabled (maxImageSize=0), skipping')
-          return
-        }
-
-        // Check image size limit (0 = disabled handled above, -1 = unlimited)
-        const imageSizeKB = imageData.length / 1024
-        if (settings.maxImageSize > 0 && imageSizeKB > settings.maxImageSize) {
-          log.info(`Image too large (${imageSizeKB.toFixed(2)}KB > ${settings.maxImageSize}KB), skipping`)
-          return
-        }
-
-        // The clipboard now holds an image, so any pending text is stale.
-        lastText = ''
-
-        // Convert to JPEG to reduce storage size (fullscreen screenshots
-        // compress from ~1MB PNG to ~0.3MB). Fall back to raw bytes if
-        // nativeImage can't decode the format.
-        const nativeImg = nativeImage.createFromBuffer(imageData)
-        const jpeg = nativeImg.isEmpty() ? Buffer.alloc(0) : nativeImg.toJPEG(90)
-        const isJpeg = jpeg.length > 0
-        const stored = isJpeg ? jpeg : imageData
-
-        // Two signatures are used for dedupe: the hash of the stored bytes
-        // (matches identical re-copies, including metadata-only changes) and a
-        // lossless pixel hash (survives the JPEG/PNG round-trip that copying
-        // an entry from history goes through). The comparison uses the pixels
-        // of the image on the clipboard; the stored signature uses the pixels
-        // of the image as saved, since the JPEG re-encode is lossy and they
-        // differ by exactly one decode/encode round-trip.
-        const imageHash = crypto.createHash('md5').update(stored).digest('hex')
-        const clipboardPixelHash = computePixelHash(nativeImg)
-        const storedImage = nativeImage.createFromBuffer(stored)
-        const storedPixelHash = computePixelHash(storedImage.isEmpty() ? nativeImg : storedImage)
-
-        try {
-          const db = getDb()
-          // Dedupe against the whole history: a repeat of an unpinned image is
-          // bumped to the top of the unpinned section, a pinned match is left
-          // untouched, and no duplicate row (or image file) is created.
-          const existing = db.prepare<[string, string | null], ClipboardHistoryRow>(
-            `SELECT id, content, pinned FROM clipboard_history
-             WHERE content_type = 'image'
-               AND (hash = ? OR (pixel_hash IS NOT NULL AND pixel_hash = ?))
-             ORDER BY pinned ASC, sort_time DESC LIMIT 1`
-          ).get(imageHash, clipboardPixelHash)
-
-          if (existing) {
-            if (existing.pinned !== 1) {
-              db.prepare('UPDATE clipboard_history SET sort_time = ? WHERE id = ?').run(Date.now(), existing.id)
-              win?.webContents.send('clipboard-change', existing.content)
-              log.info('Image already in history, moved to top of unpinned')
-            }
-            return
-          }
-
-          // New image: save it to disk and store the custom protocol URL in DB.
-          const IMAGES_DIR = path.join(app.getPath('userData'), 'images')
-          if (!fs.existsSync(IMAGES_DIR)) fs.mkdirSync(IMAGES_DIR, { recursive: true })
-
-          const filename = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${isJpeg ? 'jpg' : 'png'}`
-          const filepath = path.join(IMAGES_DIR, filename)
-          fs.writeFileSync(filepath, stored)
-
-          const imgUrl = `miniclip-img://${filename}`
-          const format = isJpeg ? 'image/jpeg' : 'image/png'
-
-          const stmt = db.prepare('INSERT INTO clipboard_history (content, content_type, original_format, hash, pixel_hash, sort_time) VALUES (?, ?, ?, ?, ?, ?)')
-          stmt.run(imgUrl, 'image', format, imageHash, storedPixelHash, Date.now())
-
-          // Always trim DB and associated files
-          trimHistory(settings.maxHistorySize)
-
-          // Notify Renderer with the protocol URL instead of base64
-          win?.webContents.send('clipboard-change', imgUrl)
-          const storedKB = stored.length / 1024
-          log.info(`Image saved to clipboard history (${storedKB.toFixed(1)}KB) -> ${filename}`)
-        } catch (e) {
-          log.error('DB Image Insert Error:', e)
-        }
-      }
-      // Handle text content (only if no image)
-      else if (text && text !== lastText) {
-        lastText = text
-        // Ignore whitespace-only captures (e.g. empty-but-indented lines in code).
-        if (!text.trim()) return
-
-        const settings = getSettings()
-
-        // History disabled (maxHistorySize = 0) or text capture disabled
-        // (maxTextSize = 0): skip storing anything.
-        if (settings.maxHistorySize === 0) {
-          log.debug('History disabled (maxHistorySize=0), skipping text')
-          return
-        }
-        if (settings.maxTextSize === 0) {
-          log.debug('Text capture disabled (maxTextSize=0), skipping')
-          return
-        }
-
-        // maxTextSize is expressed in KB, matching maxImageSize
-        // (0 = disabled handled above, -1 = unlimited).
-        const textSizeKB = Buffer.byteLength(text, 'utf-8') / 1024
-        if (settings.maxTextSize > 0 && textSizeKB > settings.maxTextSize) {
-          log.info(`Text too large (${textSizeKB.toFixed(1)}KB > ${settings.maxTextSize}KB), skipping`)
-          return
-        }
-
-        try {
-          const db = getDb()
-          // Dedupe against the whole history: a repeat of an unpinned text is
-          // bumped to the top of the unpinned section, a pinned match is left
-          // untouched, and no duplicate row is created. Older duplicate rows
-          // already in the DB are intentionally not removed.
-          const existing = db.prepare<[string], ClipboardHistoryRow>(
-            `SELECT id, pinned FROM clipboard_history
-             WHERE content_type = 'text' AND content = ?
-             ORDER BY pinned ASC, sort_time DESC LIMIT 1`
-          ).get(text)
-
-          if (existing) {
-            if (existing.pinned !== 1) {
-              db.prepare('UPDATE clipboard_history SET sort_time = ? WHERE id = ?').run(Date.now(), existing.id)
-              win?.webContents.send('clipboard-change', text)
-              log.info('Text already in history, moved to top of unpinned')
-            }
-            return
-          }
-
-          const stmt = db.prepare('INSERT INTO clipboard_history (content, content_type, sort_time) VALUES (?, ?, ?)')
-          stmt.run(text, 'text', Date.now())
-
-          // Always trim DB by default
-          trimHistory(settings.maxHistorySize)
-
-          // Notify Renderer
-          win?.webContents.send('clipboard-change', text)
-          log.info('Text saved to clipboard history')
-        } catch (e) {
-          log.error('DB Insert Error:', e)
-        }
-      }
-    } catch (err) {
-      log.error('Error in clipboard monitor:', err)
-    }
-  }, 500) // Reduced from 1000ms to 500ms for faster detection
+  const watcher = createClipboardWatcher({
+    read: readClipboard,
+    onText: handleClipboardText,
+    onImage: handleClipboardImage,
+    onError: (e) => log.error('Clipboard watcher error:', e),
+  })
+  watcher.seedText(seededText)
+  watcher.start()
+  app.on('will-quit', () => watcher.stop())
 })
 
 app.on('will-quit', () => {
