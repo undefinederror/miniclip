@@ -41,6 +41,7 @@ function App() {
     const unsubscribeWindowHidden = window.electronAPI.onWindowHidden(() => {
       setSearch("");
       setSelectedIndex(-1);
+      listRef.current?.scrollTo({ top: 0 });
     });
 
     window.addEventListener("focus", focusInput);
@@ -163,6 +164,16 @@ function App() {
       } else if (e.key === "/") {
         e.preventDefault();
         focusInput();
+      } else if (e.key === "ArrowRight") {
+        listRef.current?.children
+          .item(selectedIndex)
+          ?.querySelector("[data-type=text]")
+          ?.classList.remove("line-clamp-4");
+      } else if (e.key === "ArrowLeft") {
+        listRef.current?.children
+          .item(selectedIndex)
+          ?.querySelector("[data-type=text]")
+          ?.classList.add("line-clamp-4");
       }
     };
 
@@ -212,19 +223,19 @@ function App() {
           </span>
         </div>
 
-          <input
-            ref={inputRef}
-            type="text"
-            className="w-full bg-gnome-input border border-gnome-border rounded-lg p-2.5 text-gnome-text focus:outline-none focus:ring-2 focus:ring-gnome-accent/50 transition-all shadow-sm"
-            placeholder="Search clipboard history..."
-            value={search}
-            onFocus={() => setSelectedIndex(-1)}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setSelectedIndex(-1);
-            }}
-            autoFocus
-          />
+        <input
+          ref={inputRef}
+          type="text"
+          className="w-full bg-gnome-input border border-gnome-border rounded-lg p-2.5 text-gnome-text focus:outline-none focus:ring-2 focus:ring-gnome-accent/50 transition-all shadow-sm"
+          placeholder="Search clipboard history..."
+          value={search}
+          onFocus={() => setSelectedIndex(-1)}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setSelectedIndex(-1);
+          }}
+          autoFocus
+        />
 
         <ul ref={listRef} className="flex-1 overflow-y-auto space-y-1.5 pr-2">
           {filteredItems.map((item, index) => (
@@ -248,7 +259,10 @@ function App() {
                     className="max-w-full h-auto rounded"
                   />
                 ) : (
-                  <div className="text-sm font-medium line-clamp-4 break-all text-gnome-text whitespace-pre-wrap">
+                  <div
+                    data-type="text"
+                    className="text-sm font-medium line-clamp-4 break-all text-gnome-text whitespace-pre-wrap"
+                  >
                     {item.content}
                   </div>
                 )}
@@ -289,6 +303,18 @@ function App() {
           </span>
           <span className="whitespace-nowrap">
             <span className="bg-gnome-border/70 px-1 py-0.5 rounded mx-1">
+              ⇒
+            </span>{" "}
+            expand
+          </span>
+          <span className="whitespace-nowrap">
+            <span className="bg-gnome-border/70 px-1 py-0.5 rounded mx-1">
+              ⇐
+            </span>{" "}
+            contract
+          </span>
+          <span className="whitespace-nowrap">
+            <span className="bg-gnome-border/70 px-1 py-0.5 rounded mx-1">
               Enter
             </span>{" "}
             select
@@ -304,6 +330,12 @@ function App() {
               p
             </span>{" "}
             pin
+          </span>
+          <span className="whitespace-nowrap">
+            <span className="bg-gnome-border/70 px-1 py-0.5 rounded mx-1">
+              /
+            </span>{" "}
+            search
           </span>
         </div>
       </div>
