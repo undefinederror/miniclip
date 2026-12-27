@@ -19,3 +19,4 @@ Miniclip is a minimal clipboard manager for Linux (Wayland/X11), built with Elec
 | Logging | electron-log | 5.x |
 | Packaging | electron-builder | 26.x |
 | Linting | ESLint + @typescript-eslint | 8.x / 7.x |
+| Testing | Vitest | 2.x |

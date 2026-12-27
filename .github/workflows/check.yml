@@ -1,0 +1,32 @@
+name: Check
+
+# Single source of truth for "is this commit good?" — called by ci.yml (every
+# push / PR) and by release.yml (tag pushes, before anything is built or
+# published). Add new lint/typecheck/test steps here, not in the callers.
+on:
+  workflow_call:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Test
+        run: npm test

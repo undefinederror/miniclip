@@ -2,7 +2,7 @@
 
 ## Process Model
 
-- **Main process** (`electron/main.ts`): All system interaction — clipboard polling (500ms interval), SQLite DB, tray, window management, settings (JSON file), IPC handlers.
+- **Main process** (`electron/main.ts`): App lifecycle, IPC handlers, tray, window management, settings (JSON file), clipboard polling wiring. The Electron-free core is split into testable modules: `clipboard-watcher.ts` (polling + change detection), `history-store.ts` (queries, dedupe, trimming), `db.ts` (connection + schema/migrations).
 - **Preload** (`electron/preload.ts`): Exposes typed `window.electronAPI` via `contextBridge`. All renderer↔main communication goes through this.
 - **Renderer** (`src/`): Pure React UI. No direct Node/Electron imports. Communicates exclusively through `window.electronAPI`.
 
@@ -45,3 +45,11 @@
 
 - Global shortcuts NOT registered in-app — users set them via system settings (`miniclip show` CLI).
 - On Wayland sessions the app forces the X11 (XWayland) backend via `--ozone-platform=x11` (self-relaunch at the top of `electron/main.ts`; dev flag in `vite.config.ts`). Wayland's core clipboard protocol only serves the focused client, so an unfocused clipboard manager can't read the clipboard reliably without it.
+
+## Testing
+
+- Vitest (`npm test`), `environment: 'node'`, includes `electron/**/*.test.ts` and `src/**/*.test.ts` — **not** `.tsx`.
+- Specs are co-located with the module under test (`clipboard-watcher.test.ts` next to `clipboard-watcher.ts`).
+- Electron-free logic is deliberately extracted into `electron/{clipboard-watcher,history-store,db}.ts`: the watcher takes an injected `read()` function and the DB takes a path (tests pass `':memory:'`), so no Electron or filesystem mocking is needed.
+- No jsdom / `@testing-library` is installed — React components (focus, scroll, keyboard handling) are verified manually.
+- The gate is defined once, in `.github/workflows/check.yml` (lint → `tsc --noEmit` → `npm test`), and is used by both CI and release.

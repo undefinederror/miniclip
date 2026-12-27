@@ -38,7 +38,7 @@ export default function About() {
         <div className="flex flex-col">
           <span className="text-sm font-semibold">Built with</span>
           <span className="text-[13px] text-gnome-text-dim">
-            React · TypeScript · Vite · Electron · Tailwind CSS
+            React · TypeScript · Vite · Electron · SQLite
           </span>
         </div>
       </div>

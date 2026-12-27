@@ -6,7 +6,34 @@ on:
       - '*'
 
 jobs:
+  # Cheap gate: a mistyped tag must never publish an artifact whose version
+  # comes from package.json (scripts/build.mjs reads the version from there, not
+  # from the tag). Runs in parallel with `check`, so it costs no wall-clock time.
+  verify-version:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches package.json version
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          tag="${GITHUB_REF_NAME}"
+          echo "tag=${tag} package.json=${version}"
+          if [ "$tag" != "$version" ]; then
+            echo "::error::Tag '${tag}' does not match package.json version '${version}' — bump the version and re-tag."
+            exit 1
+          fi
+
+  # Nothing is built or published unless lint, types and tests pass. The check
+  # runs on its own runner (fresh checkout + npm ci), then the release job gets
+  # a clean workspace of its own.
+  check:
+    uses: ./.github/workflows/check.yml
+
   release:
+    needs: [verify-version, check]
     runs-on: ubuntu-latest
     steps:
       - name: Check out Git repository
@@ -17,6 +44,20 @@ jobs:
         with:
           node-version: 22
           cache: 'npm'
+
+      # Makes the AppStream metainfo sync explicit instead of an invisible side
+      # effect, and fails loudly if the entry is missing afterwards. `npm run build`
+      # (invoked by build:publish) already fires the `prebuild` hook, so this is the
+      # same idempotent script: it adds the release entry here, and the later
+      # invocation just logs "already present, skipping". Placed before `npm ci`
+      # because the script only reads package.json and the XML.
+      - name: Sync AppStream metainfo with package.json version
+        run: |
+          set -euo pipefail
+          npm run prebuild
+          version="$(node -p "require('./package.json').version")"
+          grep -q "version=\"${version}\"" build/metainfo/com.miniclip.app.appdata.xml \
+            || { echo "::error::build/metainfo/com.miniclip.app.appdata.xml has no <release version=\"${version}\"> entry"; exit 1; }
 
       - name: Install dependencies
         run: npm ci

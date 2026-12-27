@@ -29,6 +29,12 @@
 - Wrap DB operations in try/catch, log errors with `log.error()`.
 - Global error handlers for `uncaughtException` and `unhandledRejection`.
 
+## Tests
+
+- Vitest specs are co-located and named `<module>.test.ts` (`electron/*.test.ts`, `src/shared/*.test.ts`).
+- Keep modules Electron-free if you want them tested — inject the platform bits instead of importing them (see the `read()` callback in `clipboard-watcher.ts` and the `dbPath` argument in `db.ts`).
+- `npm test` must stay green: it is part of the shared gate in `.github/workflows/check.yml`, which both CI and the release job run.
+
 ## File Organization
 
 - Shared types/interfaces between main and renderer go in `src/shared/`.

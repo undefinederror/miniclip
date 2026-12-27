@@ -5,23 +5,10 @@ on:
   pull_request:
 
 jobs:
+  # The actual checks live in check.yml so release.yml runs exactly the same
+  # gate. The job id stays `test` to keep the reported status check named
+  # `CI / test` — if branch protection requires that context, re-verify the
+  # name after the first run (gh api repos/:owner/:repo/commits/<sha>/check-runs
+  # --jq '.check_runs[].name').
   test:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out Git repository
-        uses: actions/checkout@v4
-
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Test
-        run: npm test
+    uses: ./.github/workflows/check.yml
